@@ -1,3 +1,11 @@
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+# the distribution is "Election-2028"; the importable package is src/election
+[tool.uv.build-backend]
+module-name = "election"
+
 [project]
 name = "Election-2028"
 version = "0.0.0"
@@ -5,20 +13,11 @@ description = "Australian Federal Election 2028"
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
-    # - Jupyter notebooks
-    "jupyter",
-    "jupyterlab",
-    "ipykernel",
-    "watermark",
-
     # - system
-    "typing",
     "python-decouple",
-
     # - bespoke
     "readabs",
     "mgplot",
-
     # - data science
     "matplotlib",
     "numpy",
@@ -26,32 +25,64 @@ dependencies = [
     "openpyxl",
     "xlrd",
     "statsmodels",
-
+    "scipy",
+    "xarray",
     # - internet
     "requests",
     "bs4",
     "lxml",
     "webdriver_manager",
     "selenium",
-
     # - Bayesian
     "pymc>=6.0",
     "arviz>=1.0",
     "jax",
     "numpyro",
-    "graphviz",
-
+    "pytensor",
+    "netcdf4",  # saved traces (model_outputs/); h5netcdf needs h5py, which has no 3.15 wheel
     # - code
-    "nbqa",
-    "black",
-    "pylint",
     "ruff",
     "mypy",
-    "pyright",
-
     # - typing
     "pandas-stubs",
     "numpy-typing",
-    "types-selenium",
+    # no types-selenium: those stubs are for Selenium 3 and shadow Selenium 4's own inline types
     "types-requests",
 ]
+
+[tool.ruff]
+line-length = 115
+src = ["src", "."]
+extend-exclude = ["archive"]  # kept for reference, not run
+force-exclude = true  # honour the exclusion when lint.sh names a path explicitly
+lint.select = ["ALL"]  # Aggressively select all rules
+lint.ignore = [
+    "COM812",  # missing trailing comma - conflicts with ruff format
+    "CPY001",  # missing copyright notice - not used in this project
+    "D203",    # blank line before class - conflicts with D211
+    "D213",    # multi-line summary on second line - conflicts with D212
+    "EM101",   # exception with a string literal
+    "EM102",   # exception with an f-string literal
+    "T201",    # print - used to report progress to the user
+    "TRY003",  # long exception messages
+    "PD008",   # mypy dislikes .at[]; ruff dislikes .loc[]
+    "FBT001",  # boolean positional argument (show=False in plotting)
+    "FBT002",  # boolean default positional argument
+    "PLR0913", # too many arguments - chart helpers take many plotting options
+    "INP001",  # implicit namespace package - run.py and tools/ are standalone scripts
+]
+
+[tool.ruff.lint.per-file-ignores]
+# σ (sigma) in residual-check labels and reports is intended, not a confusable "o"
+"src/election/models/grw/diagnostics.py" = ["RUF001"]
+
+[tool.mypy]
+strict = true
+# pytensor ships py.typed but leaves many functions unannotated
+untyped_calls_exclude = ["pytensor"]
+
+# these ship no py.typed marker, so every import of them is an error that no
+# amount of narrowing in our own code can fix
+[[tool.mypy.overrides]]
+module = ["decouple", "pymc.*", "arviz.*", "statsmodels.*", "scipy.*"]
+ignore_missing_imports = true

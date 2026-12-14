@@ -18,9 +18,7 @@ for pattern in "voting_intention_next_${TODAY}.csv" "preferred_pm_next_${TODAY}.
     fi
 done
 
-# Run the scraper from automated/ directory (needed for relative imports)
 echo "Scraping Wikipedia..."
-cd automated
-uv run python scrape_wikipedia_polls.py
+uv run python -m election.collect polls
 
 echo "Done."

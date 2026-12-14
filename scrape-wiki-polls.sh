@@ -21,7 +21,6 @@ rm -f poll-data/*_${today}.csv
 
 # run the scraper
 echo "Scraping Wikipedia polls..."
-cd automated
-python scrape_wikipedia_polls.py
+python -m election.collect polls
 
 echo "Done."

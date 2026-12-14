@@ -1,0 +1,484 @@
+"""GRW aggregation of attitudinal polling: preferred PM and leader satisfaction, per leadership era."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import cache
+from typing import TYPE_CHECKING, Literal
+
+import matplotlib.pyplot as plt
+import mgplot as mg
+import numpy as np
+import pandas as pd
+
+from election import paths
+from election.charts.plots.house_effects import plot_house_effects_bar
+from election.charts.plots.posterior_timeseries import plot_posterior_timeseries
+from election.charts.plots.posteriors_bar import plot_posteriors_bar
+from election.checks import ensure
+from election.constants import MIDDLE_DATE, RFOOTER
+from election.data.polls import latest_poll_file, load_polling_data
+from election.models.grw import store
+from election.models.grw.diagnostics import check_residuals
+from election.models.grw.extraction import get_vector_var
+from election.models.grw.fitting import build_inputs, run_fit
+from election.models.grw.settings import ModelSettings, SamplerSettings
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    import xarray as xr
+    from matplotlib.axes import Axes
+
+    from election.models.grw.model import GrwInputs
+
+SERIES = "attitudinal"
+CHART_DIR = paths.CHARTS / "bayesian-attitudinal"
+LFOOTER = "Australia. Polling data sourced from Wikipedia. "
+ANNOTATION_LENGTH = 50  # a Brand longer than this is an annotation row, not a pollster
+
+# Higher innovation (0.3) than voting intention because attitudinal
+# data is sparser and more volatile.
+MODEL = ModelSettings(
+    innovation=0.3,
+    likelihood="StudentT",
+    constraint="zero_median",
+    min_polls=3,  # only used with zero_sum
+    min_fit_polls=5,
+)
+SAMPLER = SamplerSettings(max_tree_depth=12)
+
+Measure = Literal["ppm", "satisfied", "dissatisfied"]
+MEASURES: tuple[Measure, ...] = ("ppm", "satisfied", "dissatisfied")
+MEASURE_TITLES: dict[Measure, str] = {
+    "ppm": "Preferred Prime Minister",
+    "satisfied": "Satisfaction - Satisfied",
+    "dissatisfied": "Satisfaction - Dissatisfied",
+}
+
+
+@dataclass(frozen=True)
+class LeaderEra:
+    """A leadership era for attitudinal polling."""
+
+    leader: str  # leader surname (matches the CSV column naming)
+    party: str  # "Labor" or "Coalition"
+    start: str | None  # ISO date, or None (from the beginning of the data)
+    end: str | None  # ISO date, or None (to the end of the data)
+    ppm_palette: str  # palette for the preferred PM chart
+    ppm_color: str  # colour for the preferred PM comparison chart
+
+
+# Each era defines a leader, their party, date range and plot colours. To add
+# a new leader (e.g. a third Coalition leader or second Labor leader), append
+# an entry: the code handles any number of eras per party.
+LEADER_ERAS = [
+    LeaderEra("Albanese", "Labor", None, None, "Reds", "#dd0000"),
+    LeaderEra("Ley", "Coalition", None, "2026-02-13", "Blues", "#0000dd"),
+    LeaderEra("Taylor", "Coalition", "2026-02-13", None, "Purples", "#6600cc"),
+]
+
+# Satisfaction palette sequences, cycled per era within a party: each entry is
+# a different hue family for clear visual distinction.
+SAT_PALETTES = ["Greens", "BuPu", "YlOrBr"]
+DIS_PALETTES = ["Oranges", "RdPu", "BuGn"]
+
+# Transition dates for vertical marker lines (leader changes)
+TRANSITIONS = [("2026-02-13", "Taylor replaces Ley")]
+
+
+def _sat_palette_map() -> dict[str, tuple[str, str]]:
+    """Return leader -> (satisfied palette, dissatisfied palette), by position within party."""
+    count: dict[str, int] = {}
+    result: dict[str, tuple[str, str]] = {}
+    for era in LEADER_ERAS:
+        idx = count.get(era.party, 0)
+        result[era.leader] = (SAT_PALETTES[idx % len(SAT_PALETTES)], DIS_PALETTES[idx % len(DIS_PALETTES)])
+        count[era.party] = idx + 1
+    return result
+
+
+SAT_PALETTE_MAP = _sat_palette_map()
+
+
+def columns_for_era(era: LeaderEra) -> dict[Measure, str]:
+    """Return measure -> column name for a leader era."""
+    return {
+        "ppm": f"Preferred prime minister {era.leader}",
+        "satisfied": f"{era.leader} Satisfied",
+        "dissatisfied": f"{era.leader} Dissatisfied",
+    }
+
+
+def palette_for(era: LeaderEra, measure: Measure) -> str:
+    """Return the palette for an era and measure."""
+    if measure == "ppm":
+        return era.ppm_palette
+    sat_pal, dis_pal = SAT_PALETTE_MAP[era.leader]
+    return sat_pal if measure == "satisfied" else dis_pal
+
+
+def filter_df_to_era(df: pd.DataFrame, era: LeaderEra) -> pd.DataFrame:
+    """Return the polls within a leader's era."""
+    mask = pd.Series(data=True, index=df.index)
+    if era.start is not None:
+        mask &= df[MIDDLE_DATE] >= pd.Timestamp(era.start)
+    if era.end is not None:
+        mask &= df[MIDDLE_DATE] < pd.Timestamp(era.end)
+    return df[mask].copy()
+
+
+def _add_transition_lines(ax: Axes) -> None:
+    """Add vertical dotted lines at leadership transition dates."""
+    for date_str, label in TRANSITIONS:
+        ax.axvline(
+            pd.Period(date_str, freq="D").ordinal,
+            color="grey",
+            linestyle=":",
+            linewidth=1.5,
+            zorder=3,
+            label=label,
+        )
+
+
+@dataclass(frozen=True)
+class Fit:
+    """One column to fit: a measure for one leader era."""
+
+    era: LeaderEra
+    measure: Measure
+
+    @property
+    def column(self) -> str:
+        """Return the column modelled."""
+        return columns_for_era(self.era)[self.measure]
+
+    @property
+    def title(self) -> str:
+        """Return the label used in chart titles."""
+        return f"{self.era.leader} - {self.column}"
+
+    @property
+    def slug(self) -> str:
+        """Return the file-name stem for this fit's trace."""
+        return f"{self.era.leader.lower()}-{self.measure}"
+
+    def select(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Return the polls this fit models: the era's polls, less 3-way preferred PM polls."""
+        df_model = filter_df_to_era(df, self.era)
+        if self.measure == "ppm":  # 3-way rows (e.g. Hanson) are excluded from PPM only
+            df_model = df_model[~df_model["_ppm_3way"]].copy()
+        return df_model
+
+
+def eras_by_party() -> dict[str, list[LeaderEra]]:
+    """Return the eras grouped by party, in LEADER_ERAS order."""
+    grouped: dict[str, list[LeaderEra]] = defaultdict(list)
+    for era in LEADER_ERAS:
+        grouped[era.party].append(era)
+    return grouped
+
+
+def fits() -> list[Fit]:
+    """Return every fit, by measure, then party, then era."""
+    return [Fit(era, measure) for measure in MEASURES for eras in eras_by_party().values() for era in eras]
+
+
+# --- data
+@cache
+def load_polls(source: Path) -> pd.DataFrame:
+    """Load and prepare one attitudinal capture for modelling (cached per file)."""
+    df = load_polling_data("preferred_pm", source=source)
+    if "parsed_date" in df.columns and MIDDLE_DATE not in df.columns:
+        df[MIDDLE_DATE] = pd.to_datetime(df["parsed_date"])
+
+    # drop annotation/marker rows (non-numeric Brand values that are very long)
+    marker_mask = df["Brand"].str.len() > ANNOTATION_LENGTH
+    if marker_mask.any():
+        print(f"Dropped {marker_mask.sum()} annotation row(s)")
+        df = df[~marker_mask].copy()
+
+    # 3-way PPM rows have a third candidate (e.g. Hanson): excluded from PPM
+    # analysis, but their satisfaction data is still valid. A column, so it
+    # survives index changes and filtering.
+    two_way = ["Albanese", "Unsure", "Don't know", *(e.leader for e in LEADER_ERAS if e.party == "Coalition")]
+    third_party_cols = [
+        c
+        for c in df.columns
+        if c.startswith("Preferred prime minister") and not any(c.endswith(s) for s in two_way)
+    ]
+    for col in third_party_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["_ppm_3way"] = df[third_party_cols].notna().any(axis=1) if third_party_cols else False
+    print(f"Identified {df['_ppm_3way'].sum()} non-2-way PPM rows (excluded from PPM analysis only)")
+
+    numeric_cols: list[str] = []
+    for era in LEADER_ERAS:
+        numeric_cols.extend(c for c in columns_for_era(era).values() if c not in numeric_cols)
+        if (dk_col := f"{era.leader} Don't know") not in numeric_cols:
+            numeric_cols.append(dk_col)
+    numeric_cols.append("Preferred prime minister Don't know")
+    for col in numeric_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    print(f"{source.name}: {len(df)} polls, {df[MIDDLE_DATE].min():%Y-%m-%d} to {df[MIDDLE_DATE].max():%Y-%m-%d}")
+    return df
+
+
+# --- estimate
+def _fit_and_save(
+    fit: Fit, source: Path, sampler: SamplerSettings, records: dict[str, store.FitRecord]
+) -> tuple[GrwInputs, xr.DataTree] | None:
+    """Fit one column, save its trace, and record it in the manifest; None if it was skipped."""
+    df = load_polls(source)
+    result: tuple[GrwInputs, xr.DataTree] | None = None
+    if fit.column in df.columns:
+        result = run_fit(fit.select(df), fit.column, MODEL, sampler)
+    else:
+        print(f"Skipping {fit.column} - not in data")
+    if result is None:
+        records.pop(fit.slug, None)
+    else:
+        store.save_trace(SERIES, fit.slug, result[1])
+        records[fit.slug] = store.FitRecord(
+            slug=fit.slug,
+            title=fit.title,
+            column=fit.column,
+            source=source.name,
+            estimated=store.now(),
+            model=MODEL.as_dict(),
+            sampler=sampler.as_dict(),
+        )
+    store.write_manifest(SERIES, records)
+    return result
+
+
+def estimate(sampler: SamplerSettings, only: str | None = None) -> None:
+    """Fit every attitudinal column (or those whose title contains only) and save the traces; no charts."""
+    source = latest_poll_file("preferred_pm")
+    records = store.read_manifest(SERIES)
+    chosen = [f for f in fits() if only is None or only.lower() in f.title.lower()]
+    ensure(bool(chosen), f"No attitudinal fit matches {only!r}")
+    for fit in chosen:
+        _fit_and_save(fit, source, sampler, records)
+
+
+# --- analyse
+@dataclass(frozen=True)
+class _Estimate:
+    """A fit's posterior samples (one row per day), and the polls it covers."""
+
+    samples: pd.DataFrame
+    polls: pd.DataFrame  # PeriodIndex; the era's polls with a non-zero value in column
+    column: str
+    palette: str
+
+
+def _nonzero_polls(df: pd.DataFrame, column: str) -> pd.DataFrame:
+    """Return the polls with a non-zero, non-missing value in column, on a daily PeriodIndex."""
+    df_plot = df[df[column].replace(0, np.nan).notna()].copy()
+    df_plot.index = pd.PeriodIndex(df_plot[MIDDLE_DATE], freq="D")
+    return df_plot
+
+
+def analyse_fit(
+    fit: Fit, df: pd.DataFrame, inputs: GrwInputs, trace: xr.DataTree, *, settings: ModelSettings, show: bool
+) -> _Estimate:
+    """Draw one fit's own charts (scalar posteriors, house effects, residuals); return its estimate."""
+    df_model = fit.select(df)
+    palette = palette_for(fit.era, fit.measure)
+
+    plot_posteriors_bar(trace, series_name=fit.title, rfooter=RFOOTER, lfooter=LFOOTER, palette=palette, show=show)
+    if settings.constraint == "zero_median":
+        rheader = "Median house effect = 0"
+    else:
+        rheader = f"Sum to zero: {', '.join(inputs.he_sum_inclusions)}"
+    plot_house_effects_bar(
+        trace,
+        inputs.back_firm_map,
+        model_name=fit.title,
+        poll_counts=inputs.poll_counts,
+        palette=palette,
+        rheader=rheader,
+        rfooter=RFOOTER,
+        lfooter=LFOOTER,
+        show=show,
+    )
+    check_residuals(inputs, trace, verbose=True, show=show)
+
+    samples = get_vector_var("voting_intention", trace) - inputs.centre_offset
+    samples.index = pd.period_range(inputs.day_zero, periods=len(samples), freq="D")
+    return _Estimate(samples, _nonzero_polls(df_model, fit.column), fit.column, palette)
+
+
+def _plot_combined(
+    curves: Sequence[tuple[LeaderEra, pd.DataFrame, pd.DataFrame | None, str | None, str]],
+    *,
+    title: str,
+    ylabel: str,
+    n_polls: int,
+    show: bool,
+    zero_line: bool = False,
+    ncol: int = 2,
+) -> None:
+    """Draw several eras' posterior time series on one 12x6 chart, with leader-change lines.
+
+    Each curve is (era, samples, polls or None, poll column or None, palette).
+    """
+    _, ax = plt.subplots(figsize=(12, 6))
+    for era, samples, polls, column, palette in curves:
+        ax, _ = plot_posterior_timeseries(
+            samples, poll_data=polls, poll_column=column, legend_stem=era.leader, palette=palette, ax=ax
+        )
+    if zero_line:
+        ax.axhline(0, color="black", linestyle="-", linewidth=0.5, zorder=2)
+    _add_transition_lines(ax)
+    mg.finalise_plot(
+        ax,
+        title=title,
+        ylabel=ylabel,
+        legend={"loc": "best", "fontsize": "xx-small", "ncol": ncol},
+        rfooter=RFOOTER,
+        lfooter=f"{LFOOTER}n={n_polls} polls.",
+        show=show,
+    )
+
+
+def _net_satisfaction(
+    era: LeaderEra, df: pd.DataFrame, est: dict[tuple[str, Measure], _Estimate]
+) -> tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Return net satisfaction samples (satisfied - dissatisfied), its polls, and its poll column."""
+    sat = est[era.leader, "satisfied"].samples
+    dis = est[era.leader, "dissatisfied"].samples
+    common_idx = sat.index.intersection(dis.index)
+    net_samples = sat.loc[common_idx] - dis.loc[common_idx]
+
+    cols = columns_for_era(era)
+    df_era = filter_df_to_era(df, era)
+    df_net = df_era[df_era[cols["satisfied"]].notna() & df_era[cols["dissatisfied"]].notna()].copy()
+    net_col = f"{era.leader} Net Satisfaction"
+    df_net[net_col] = pd.to_numeric(df_net[cols["satisfied"]], errors="coerce") - pd.to_numeric(
+        df_net[cols["dissatisfied"]], errors="coerce"
+    )
+    df_net = df_net[df_net[net_col].notna()].copy()
+    df_net.index = pd.PeriodIndex(df_net[MIDDLE_DATE], freq="D")
+    return net_samples, df_net, net_col
+
+
+NetData = dict[str, tuple[pd.DataFrame, pd.DataFrame, str]]  # leader -> (samples, polls, column)
+
+
+def _net_by_party(net_eras: list[LeaderEra], net: NetData, show: bool) -> None:
+    """Draw net satisfaction for each party, with its polls."""
+    by_party: dict[str, list[LeaderEra]] = defaultdict(list)
+    for era in net_eras:
+        by_party[era.party].append(era)
+    for party, eras in by_party.items():
+        curves = [(e, net[e.leader][0], net[e.leader][1], net[e.leader][2], e.ppm_palette) for e in eras]
+        _plot_combined(
+            curves,
+            title=f"Net Satisfaction: {party}",
+            ylabel="Percentage points",
+            n_polls=sum(len(net[e.leader][1]) for e in eras),
+            show=show,
+            zero_line=True,
+        )
+
+
+def _net_all_parties(net_eras: list[LeaderEra], net: NetData, show: bool) -> None:
+    """Draw every party's net satisfaction on one chart, lines only."""
+    _plot_combined(
+        [(e, net[e.leader][0], None, None, e.ppm_palette) for e in net_eras],
+        title="Net Satisfaction",
+        ylabel="Percentage points",
+        n_polls=sum(len(net[e.leader][1]) for e in net_eras),
+        show=show,
+        zero_line=True,
+        ncol=3,
+    )
+
+
+# a fit's model inputs, trace and settings; None if the fit was skipped
+type Fitted = tuple[GrwInputs, xr.DataTree, ModelSettings]
+
+
+def _chart_fits(df: pd.DataFrame, source: Callable[[Fit], Fitted | None], show: bool) -> None:
+    """Chart each fit as soon as source delivers it; each combined chart once its fits are done.
+
+    source either fits the column now (run) or loads its saved trace (analyse),
+    so both draw the same charts with the same code.
+    """
+    CHART_DIR.mkdir(parents=True, exist_ok=True)
+    mg.set_chart_dir(str(CHART_DIR))
+    mg.clear_chart_dir()
+
+    est: dict[tuple[str, Measure], _Estimate] = {}
+    for measure in MEASURES:
+        for party, eras in eras_by_party().items():
+            for era in eras:
+                fit = Fit(era, measure)
+                if (fitted := source(fit)) is None:
+                    continue
+                inputs, trace, settings = fitted
+                est[era.leader, measure] = analyse_fit(fit, df, inputs, trace, settings=settings, show=show)
+            done = [(e, est[e.leader, measure]) for e in eras if (e.leader, measure) in est]
+            if done:
+                _plot_combined(
+                    [(e, x.samples, x.polls, x.column, x.palette) for e, x in done],
+                    title=f"{MEASURE_TITLES[measure]}: {party}",
+                    ylabel="Percent (%)",
+                    n_polls=sum(len(x.polls) for _, x in done),
+                    show=show,
+                )
+            plt.close("all")
+
+    net_eras = [e for e in LEADER_ERAS if (e.leader, "satisfied") in est and (e.leader, "dissatisfied") in est]
+    net = {era.leader: _net_satisfaction(era, df, est) for era in net_eras}
+    _net_by_party(net_eras, net, show)
+
+    # preferred PM, every party on one chart, lines only. The poll count is the
+    # era's polls with a preferred PM value, 3-way polls included (as before).
+    ppm_eras = [e for e in LEADER_ERAS if (e.leader, "ppm") in est]
+    n_ppm = sum(len(_nonzero_polls(filter_df_to_era(df, e), columns_for_era(e)["ppm"])) for e in ppm_eras)
+    _plot_combined(
+        [(e, est[e.leader, "ppm"].samples, None, None, est[e.leader, "ppm"].palette) for e in ppm_eras],
+        title="Preferred Prime Minister",
+        ylabel="Percent (%)",
+        n_polls=n_ppm,
+        show=show,
+        ncol=3,
+    )
+    _net_all_parties(net_eras, net, show)
+    plt.close("all")
+
+
+def run(sampler: SamplerSettings, show: bool = False) -> None:
+    """Fit, save and chart each attitudinal column in turn (charts/bayesian-attitudinal/)."""
+    source = latest_poll_file("preferred_pm")
+    records = store.read_manifest(SERIES)
+
+    def fit_now(fit: Fit) -> Fitted | None:
+        result = _fit_and_save(fit, source, sampler, records)
+        return None if result is None else (*result, MODEL)
+
+    _chart_fits(load_polls(source), fit_now, show)
+
+
+def analyse(show: bool = False) -> None:
+    """Draw every attitudinal chart from the saved traces (charts/bayesian-attitudinal/)."""
+    records = store.read_manifest(SERIES)
+    ensure(bool(records), "No saved attitudinal fits: run the estimate step")
+    sources = {rec.source for rec in records.values()}
+    ensure(len(sources) == 1, f"Attitudinal fits come from different poll files: {sorted(sources)}")
+    df = load_polls(paths.POLL_DATA / sources.pop())
+
+    def load_saved(fit: Fit) -> Fitted | None:
+        if (rec := records.get(fit.slug)) is None:
+            print(f"No saved fit for {fit.title} - skipping")
+            return None
+        print(f"\n--- {fit.title} (fitted {rec.estimated} to {rec.source})")
+        settings = ModelSettings.from_dict(rec.model)
+        inputs = build_inputs(fit.select(df), fit.column, settings, verbose=False)
+        return inputs, store.load_trace(SERIES, fit.slug), settings
+
+    _chart_fits(df, load_saved, show)

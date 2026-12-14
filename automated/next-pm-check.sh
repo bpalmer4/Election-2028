@@ -4,7 +4,7 @@
 home=/Users/bryanpalmer
 project=Election-2028
 working=automated
-runrun=next_pm_scraper.py
+job=next-pm  # python -m election.collect <job>
 
 # move to the home directory
 cd $home
@@ -16,7 +16,7 @@ source $home/$project/.venv/bin/activate
 cd $project/$working
 
 # initiate the data capture with next PM scraper
-python ./$runrun >>z-next-pm-log.log 2>>z-next-pm-err.log
+python -m election.collect $job >>z-next-pm-log.log 2>>z-next-pm-err.log
 
 # Only commit and push if scraper succeeded (exit code 0)
 if [ $? -eq 0 ]; then

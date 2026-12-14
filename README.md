@@ -4,139 +4,122 @@ Polling and betting analysis for the next Australian Federal Election, which mus
 
 ## Overview
 
-This project provides automated data capture, analysis, and visualization of:
-- **Betting odds** from Sportsbet for election winner markets
-- **Polling data** from Wikipedia (voting intention and preferred PM)
-- **Statistical analysis** using LOESS smoothing and Bayesian methods (PyMC)
-
-## Features
-
-- Daily automated scraping of Sportsbet betting odds
-- Three-times-daily polling data capture from Wikipedia
-- LOESS trend analysis with 90-day smoothing
-- Bayesian Generalized Random Walk (GRW) model for poll aggregation
-- House effects estimation for pollsters
-- Email notifications for data changes and scraper failures
-- Historical election context (1946-2025)
+- **Betting odds** from Sportsbet: the election-winner and next-prime-minister markets, captured daily
+- **Polling data** from Wikipedia: voting intention and attitudinal (preferred PM, leader satisfaction), checked three times a day
+- **Analysis**: implied probabilities from betting odds, LOESS poll trends, and a Bayesian Gaussian-random-walk poll aggregation with pollster house effects (PyMC)
+- **Context**: federal election results from 1946 to 2025
+- Email notifications for new polls and scraper failures
 
 ## Directory Structure
 
 ```
 Election-2028/
-├── notebooks/           # Jupyter notebooks for analysis & development
-│   ├── pymc/            # PyMC Bayesian analysis modules
-│   ├── common.py        # Shared constants, party colors, utilities
-│   ├── polling_data_etl.py
-│   └── *.ipynb          # Analysis notebooks
-├── automated/           # Production scripts & cron jobs
-│   ├── robust_scraper.py        # Sportsbet odds scraper
-│   ├── check_new_polls.py       # Poll monitoring
-│   ├── scrape_wikipedia_polls.py
-│   └── notifications.py
-├── betting-data/        # Captured betting odds (CSV)
-├── poll-data/           # Polling data snapshots (CSV)
-├── charts/              # Generated visualizations
-│   ├── election-winner/
-│   ├── LOESS-trend/
-│   ├── bayesian-aggregation/
-│   └── previous-elections/
-└── historic-data/       # Historical election results (1946-2025)
+├── src/election/        # the package
+│   ├── collect/         # data capture (Sportsbet, Wikipedia, poll check, email)
+│   ├── data/            # loaders for the captured and historic data
+│   ├── analysis/        # pure calculations (probabilities, LOESS, voting blocs)
+│   ├── charts/          # chart sets drawn by run.py
+│   └── models/grw/      # Bayesian GRW poll aggregation
+├── run.py               # draw the chart sets
+├── lint.sh              # ruff + mypy
+├── automated/           # scheduled-job wrappers, .env, logs
+├── betting-data/        # captured betting odds (CSV)
+├── poll-data/           # dated polling snapshots (CSV)
+├── historic-data/       # election results and preference flows
+├── charts/              # generated charts (gitignored)
+├── model_outputs/       # saved model traces (gitignored)
+└── archive/             # retired code, kept for reference (gitignored)
 ```
 
 ## Requirements
 
-- Python >= 3.13
-- [uv](https://github.com/astral-sh/uv) package manager
-- Chrome/Chromium (for Selenium-based scraping)
+- Python >= 3.15
+- [uv](https://github.com/astral-sh/uv)
+- Chrome (Selenium drives it to scrape Sportsbet)
 
 ## Setup
 
 ```bash
-# Clone the repository
 git clone <repository-url>
 cd Election-2028
-
-# Install dependencies with uv
 uv sync
+./test-mgplot.sh                              # install the local mgplot plotting library
 
-# Install custom plotting library
-./test-mgplot.sh
-
-# Configure email notifications (optional)
-cp automated/.env.example automated/.env
-# Edit .env with your SMTP credentials
+cp automated/.env.example automated/.env      # email settings for notifications (optional)
 ```
 
 ## Usage
 
-### Manual Data Capture
+### Data capture
 
 ```bash
-# Capture betting odds
-cd automated/
-python robust_scraper.py
-
-# Check for new polls
-python check_new_polls.py
-
-# Scrape Wikipedia polling data
-python scrape_wikipedia_polls.py
+uv run python -m election.collect winner      # Sportsbet election-winner odds
+uv run python -m election.collect next-pm     # Sportsbet next-PM odds
+uv run python -m election.collect polls       # scrape the Wikipedia polling tables
+uv run python -m election.collect poll-check  # check for new polls; save and email any found
 ```
 
-### Running Notebooks
+### Charts
 
 ```bash
-# Start Jupyter
-uv run jupyter lab
-
-# Key notebooks:
-# - chart_election_winner_at_sportsbet.ipynb  (betting visualizations)
-# - chart_LOESS_Trend_Analysis.ipynb          (polling trends)
-# - bayesian_grw_voting_intention.ipynb       (Bayesian aggregation)
+uv run run.py --list            # the chart sets: winner, next-pm, loess, history, farrer
+uv run run.py winner loess      # draw some
+uv run run.py --all             # draw every active set
 ```
 
-### Code Quality
+### Bayesian poll aggregation
 
 ```bash
-# Lint Python files and notebooks
-./notebooks/lint-all.sh notebooks/
+uv run python -m election.models.grw                  # estimate, then chart, both series
+uv run python -m election.models.grw --series vi      # voting intention only (or: attitudinal)
+uv run python -m election.models.grw --analyse-only   # redraw the charts from saved traces
+uv run python -m election.models.grw --help           # all options
 ```
 
-## Automation (Cron Jobs)
+Estimation samples 5000 draws × 4 chains per fit, so it takes a while. Each fit's trace is saved under `model_outputs/grw/`, so the charts can be redrawn without sampling again.
 
-The project includes cron job scripts for automated data capture:
+### Code quality
 
-| Script | Schedule | Purpose |
-|--------|----------|---------|
-| `betting-market-check.sh` | 6:32 AM daily | Capture Sportsbet odds |
-| `poll-check.sh` | 6:58 AM, 12:58 PM, 6:58 PM | Check for new polls |
+```bash
+./lint.sh                       # ruff format, ruff check --fix, mypy strict on src/ and run.py
+```
+
+## Scheduled Jobs
+
+launchd jobs (`~/Library/LaunchAgents/com.bryanpalmer.*.plist`) run the wrappers in `automated/`:
+
+| Wrapper | Time | Purpose |
+|---|---|---|
+| `betting-market-check.sh` | 06:32 daily | capture election-winner odds; commit and push the CSV |
+| `next-pm-check.sh` | 06:42 daily | capture next-PM odds; commit and push the CSV |
+| `poll-check.sh` | 06:58, 12:58, 18:58 | check Wikipedia for new polls |
 
 ## Data Formats
 
-### Betting Data
+### Betting data
 ```csv
 Datetime,Party,Odds
 2025-05-07 16:22:45,Labor,1.33
 2025-05-07 16:22:45,Coalition,3.35
 ```
 
-### Polling Data (Voting Intention)
+### Polling data (voting intention)
 ```csv
 Date,Brand,Sample size,Primary vote ALP,Primary vote L/NP,2PP vote ALP,...
 ```
 
-### Polling Data (Preferred PM)
+### Polling data (preferred PM)
 ```csv
-Date,Brand,Sample size,Preferred prime minister Albanese,Preferred prime minister Ley,...
+Date,Brand,Sample size,Preferred prime minister Albanese,Preferred prime minister Taylor,...
 ```
 
 ## Key Dependencies
 
-- **Data Science**: pandas, numpy, matplotlib, statsmodels
-- **Web Scraping**: selenium, beautifulsoup4, webdriver_manager
-- **Bayesian**: pymc, arviz, jax, numpyro
-- **Visualization**: mgplot (custom), matplotlib
-- **Utilities**: readabs, python-decouple
+- **Data science**: pandas, numpy, scipy, matplotlib, statsmodels, xarray
+- **Web scraping**: selenium, beautifulsoup4, lxml, webdriver_manager, requests
+- **Bayesian**: pymc, pytensor, arviz, jax, numpyro, netCDF4
+- **Own libraries**: mgplot (charts), readabs
+- **Utilities**: python-decouple
 
 ## License
 

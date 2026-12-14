@@ -5,7 +5,7 @@
 home=/Users/bryanpalmer
 project=Election-2028
 working=automated
-runrun=robust_scraper.py
+job=winner  # python -m election.collect <job>
 
 # move to the home directory
 cd $home
@@ -17,7 +17,7 @@ source $home/$project/.venv/bin/activate
 cd $project/$working
 
 #initiate the data capture with robust scraper  
-python ./$runrun >>z-betting-log.log 2>>z-betting-err.log
+python -m election.collect $job >>z-betting-log.log 2>>z-betting-err.log
 
 # Only commit and push if scraper succeeded (exit code 0)
 if [ $? -eq 0 ]; then

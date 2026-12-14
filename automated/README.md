@@ -1,68 +1,58 @@
-# Robust Election Scraper
+# automated/
 
-This directory contains an election betting scraper with email notifications and better error handling.
+The scheduled data-capture jobs. Each shell wrapper activates the project's `.venv` and runs one job of the `election.collect` package. The Python code lives in `src/election/collect/`; nothing here is Python.
 
-## Files
+## Contents
 
-- `robust_scraper.py` - Main scraper with fallback mechanisms
-- `config.py` - Configuration settings and CSS selectors
-- `notifications.py` - Email notification system  
-- `election-winner.sh` - Updated cron job script
-- `.env.example` - Example environment configuration
+| File | Purpose |
+|---|---|
+| `betting-market-check.sh` | `python -m election.collect winner`; on success, commits and pushes `betting-data/sportsbet-2028-election-winner.csv` |
+| `next-pm-check.sh` | `python -m election.collect next-pm`; on success, commits and pushes `betting-data/sportsbet-2028-next-pm.csv` |
+| `poll-check.sh` | `python -m election.collect poll-check`: checks Wikipedia for new polls, saves and emails any found |
+| `.env` / `.env.example` | email and scraper settings (see below) |
+| `voting_intention_corrections.csv` | hand corrections applied to scraped voting-intention polls |
+| `*.log` | job output |
 
-## Setup
+## Schedule
 
-### 1. Email Notifications
+The jobs run under launchd, from `~/Library/LaunchAgents/com.bryanpalmer.{betting-market-check,next-pm-check,poll-check}.plist`:
 
-Copy the example environment file and configure your email settings:
+| Job | Time |
+|---|---|
+| betting-market-check | 06:32 daily |
+| next-pm-check | 06:42 daily |
+| poll-check | 06:58, 12:58, 18:58 |
+
+## Settings (`.env`)
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` with your email settings:
+| Key | Default | Use |
+|---|---|---|
+| `SMTP_SERVER` | `smtp.gmail.com` | outgoing mail server |
+| `SMTP_PORT` | `587` | |
+| `SENDER_EMAIL` | | notifications are skipped if unset |
+| `SENDER_PASSWORD` | | for Gmail, an app password (needs 2-factor auth; https://myaccount.google.com/apppasswords) |
+| `RECIPIENT_EMAIL` | | |
+| `SCRAPER_RETRY_ATTEMPTS` | `3` | Sportsbet page-load attempts |
+| `SCRAPER_RETRY_DELAY` | `5.0` | seconds between attempts |
+
+## Running a job by hand
+
+From anywhere in the project:
 
 ```bash
-# For Gmail (recommended)
-SMTP_SERVER=smtp.gmail.com
-SMTP_PORT=587
-SENDER_EMAIL=your-email@gmail.com
-SENDER_PASSWORD=your-app-password  # Not your regular password!
-RECIPIENT_EMAIL=your-email@gmail.com
-```
-
-**Important for Gmail users:**
-1. Enable 2-factor authentication on your Google account
-2. Generate an app-specific password at: https://myaccount.google.com/apppasswords
-3. Use the app password, not your regular Gmail password
-
-### 2. Update Cron Job
-
-```bash
-chmod +x election-winner.sh
-```
-
-With a crontab entry along the following lines/including the full path 
-```
-58 6 * * * [PATH]/Election-2028/automated/election-winner.sh
-```
-
-### 3. Test the Scraper
-
-Test manually before relying on the cron job:
-
-```bash
-cd /Users/bryanpalmer/Election-2028/automated
-python robust_scraper.py
+uv run python -m election.collect winner      # or: next-pm, polls, poll-check
 ```
 
 ## Troubleshooting
 
-If scraping fails repeatedly:
+If a Sportsbet scrape fails repeatedly:
 
-1. Check the website manually - layout may have changed significantly
-2. Update CSS selectors in `config.py`
-3. Check Chrome/ChromeDriver compatibility
-4. Verify internet connectivity and website availability
+1. Check the market page by hand: the layout or the market URL may have changed.
+2. Update the selectors in `src/election/collect/sportsbet_winner.py` or `sportsbet_next_pm.py`.
+3. Check the Chrome / ChromeDriver versions.
 
-The scraper is designed to be more resilient to minor website changes, but major redesigns may still require manual updates to the CSS selectors.
+If the Wikipedia scrape breaks, the page structure has usually changed. The fix-ups are in `src/election/collect/wikipedia.py`.

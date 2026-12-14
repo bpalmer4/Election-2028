@@ -15,4 +15,4 @@ source $home/$project/.venv/bin/activate
 
 # move to the working directory
 cd $project/$working
-python check_new_polls.py >>poll-check-log.log 2>>poll-check-err.log
+python -m election.collect poll-check >>poll-check-log.log 2>>poll-check-err.log
