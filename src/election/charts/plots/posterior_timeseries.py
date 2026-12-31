@@ -137,7 +137,7 @@ def plot_posterior_timeseries(
         )
 
     median = samples.quantile(q=0.5, axis=1).rename(f"{legend_stem} Median")
-    ax = mg.line_plot(median, ax=ax, color=median_color, width=1, annotate=True)
+    ax = mg.line_plot(median, ax=ax, color=median_color, width=1, annotate=True, rounding=1)
 
     loess: pd.Series | None = None
     if loess_day_span is not None and poll_data is not None and poll_column is not None:

@@ -1,7 +1,8 @@
 """GRW aggregation of attitudinal polling: preferred PM and leader satisfaction, per leadership era."""
 
+import math
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
@@ -46,14 +47,19 @@ MODEL = ModelSettings(
     min_polls=3,  # only used with zero_sum
     min_fit_polls=5,
 )
+# Net satisfaction is modelled directly, on each poll's own net, because some
+# polls publish only a net. Net is the difference of two series that each step
+# by MODEL.innovation a day, so its step is sqrt(2) times as large.
+NET_MODEL = replace(MODEL, innovation=MODEL.innovation * math.sqrt(2))
 SAMPLER = SamplerSettings(max_tree_depth=12)
 
-Measure = Literal["ppm", "satisfied", "dissatisfied"]
-MEASURES: tuple[Measure, ...] = ("ppm", "satisfied", "dissatisfied")
+Measure = Literal["ppm", "satisfied", "dissatisfied", "net"]
+MEASURES: tuple[Measure, ...] = ("ppm", "satisfied", "dissatisfied", "net")
 MEASURE_TITLES: dict[Measure, str] = {
     "ppm": "Preferred Prime Minister",
     "satisfied": "Satisfaction - Satisfied",
     "dissatisfied": "Satisfaction - Dissatisfied",
+    "net": "Net Satisfaction",
 }
 
 
@@ -62,11 +68,12 @@ class LeaderEra:
     """A leadership era for attitudinal polling."""
 
     leader: str  # leader surname (matches the CSV column naming)
-    party: str  # "Labor" or "Coalition"
+    party: str  # "Labor", "Coalition" or "One Nation"
     start: str | None  # ISO date, or None (from the beginning of the data)
     end: str | None  # ISO date, or None (to the end of the data)
-    ppm_palette: str  # palette for the preferred PM chart
+    ppm_palette: str  # palette for the preferred PM and net satisfaction charts
     ppm_color: str  # colour for the preferred PM comparison chart
+    measures: tuple[Measure, ...] = MEASURES  # the measures modelled for this leader
 
 
 # Each era defines a leader, their party, date range and plot colours. To add
@@ -76,6 +83,7 @@ LEADER_ERAS = [
     LeaderEra("Albanese", "Labor", None, None, "Reds", "#dd0000"),
     LeaderEra("Ley", "Coalition", None, "2026-02-13", "Blues", "#0000dd"),
     LeaderEra("Taylor", "Coalition", "2026-02-13", None, "Purples", "#6600cc"),
+    LeaderEra("Hanson", "One Nation", None, None, "Oranges", "#ff8c00", measures=("net",)),
 ]
 
 # Satisfaction palette sequences, cycled per era within a party: each entry is
@@ -107,12 +115,18 @@ def columns_for_era(era: LeaderEra) -> dict[Measure, str]:
         "ppm": f"Preferred prime minister {era.leader}",
         "satisfied": f"{era.leader} Satisfied",
         "dissatisfied": f"{era.leader} Dissatisfied",
+        "net": f"{era.leader} Net Satisfaction",  # calculated in load_polls
     }
+
+
+def model_for(measure: Measure) -> ModelSettings:
+    """Return the model settings for a measure."""
+    return NET_MODEL if measure == "net" else MODEL
 
 
 def palette_for(era: LeaderEra, measure: Measure) -> str:
     """Return the palette for an era and measure."""
-    if measure == "ppm":
+    if measure in {"ppm", "net"}:
         return era.ppm_palette
     sat_pal, dis_pal = SAT_PALETTE_MAP[era.leader]
     return sat_pal if measure == "satisfied" else dis_pal
@@ -181,10 +195,39 @@ def eras_by_party() -> dict[str, list[LeaderEra]]:
 
 def fits() -> list[Fit]:
     """Return every fit, by measure, then party, then era."""
-    return [Fit(era, measure) for measure in MEASURES for eras in eras_by_party().values() for era in eras]
+    return [
+        Fit(era, measure)
+        for measure in MEASURES
+        for eras in eras_by_party().values()
+        for era in eras
+        if measure in era.measures
+    ]
 
 
 # --- data
+def _to_number(values: pd.Series) -> pd.Series:
+    """Return values as numbers, reading text such as '46%', '+4' or '-3'; missing if unreadable.
+
+    Wikipedia writes negatives with a true minus sign, not a hyphen.
+    """
+    text = values.astype("string").str.replace("\N{MINUS SIGN}", "-").str.replace("%", "").str.strip()
+    return pd.to_numeric(text, errors="coerce").astype("Float64").astype(float)
+
+
+def _net_satisfaction(df: pd.DataFrame, leader: str) -> pd.Series:
+    """Return each poll's net satisfaction for a leader: satisfied less dissatisfied where a poll gives both.
+
+    The published net is used only for polls that give nothing else, because
+    Wikipedia's net is sometimes mistyped (e.g. -8 for Taylor's 37/29, Resolve, 13-16 May 2026).
+    """
+    missing = pd.Series(np.nan, index=df.index)
+    satisfied, dissatisfied, published = (
+        _to_number(df[col]) if (col := f"{leader} {kind}") in df.columns else missing
+        for kind in ("Satisfied", "Dissatisfied", "Net")
+    )
+    return (satisfied - dissatisfied).fillna(published)
+
+
 @cache
 def load_polls(source: Path) -> pd.DataFrame:
     """Load and prepare one attitudinal capture for modelling (cached per file)."""
@@ -220,7 +263,9 @@ def load_polls(source: Path) -> pd.DataFrame:
     numeric_cols.append("Preferred prime minister Don't know")
     for col in numeric_cols:
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = _to_number(df[col])
+    for era in LEADER_ERAS:
+        df[columns_for_era(era)["net"]] = _net_satisfaction(df, era.leader)
     print(f"{source.name}: {len(df)} polls, {df[MIDDLE_DATE].min():%Y-%m-%d} to {df[MIDDLE_DATE].max():%Y-%m-%d}")
     return df
 
@@ -231,9 +276,10 @@ def _fit_and_save(
 ) -> tuple[GrwInputs, xr.DataTree] | None:
     """Fit one column, save its trace, and record it in the manifest; None if it was skipped."""
     df = load_polls(source)
+    settings = model_for(fit.measure)
     result: tuple[GrwInputs, xr.DataTree] | None = None
     if fit.column in df.columns:
-        result = run_fit(fit.select(df), fit.column, MODEL, sampler)
+        result = run_fit(fit.select(df), fit.column, settings, sampler)
     else:
         print(f"Skipping {fit.column} - not in data")
     if result is None:
@@ -246,7 +292,7 @@ def _fit_and_save(
             column=fit.column,
             source=source.name,
             estimated=store.now(),
-            model=MODEL.as_dict(),
+            model=settings.as_dict(),
             sampler=sampler.as_dict(),
         )
     store.write_manifest(SERIES, records)
@@ -269,14 +315,18 @@ class _Estimate:
     """A fit's posterior samples (one row per day), and the polls it covers."""
 
     samples: pd.DataFrame
-    polls: pd.DataFrame  # PeriodIndex; the era's polls with a non-zero value in column
+    polls: pd.DataFrame  # PeriodIndex; the era's polls with a value in column
     column: str
     palette: str
 
 
-def _nonzero_polls(df: pd.DataFrame, column: str) -> pd.DataFrame:
-    """Return the polls with a non-zero, non-missing value in column, on a daily PeriodIndex."""
-    df_plot = df[df[column].replace(0, np.nan).notna()].copy()
+def _polls_with_value(df: pd.DataFrame, column: str, *, zero_is_missing: bool = True) -> pd.DataFrame:
+    """Return the polls with a value in column, on a daily PeriodIndex.
+
+    A zero percentage means missing; a net of zero is a real reading.
+    """
+    values = df[column].replace(0, np.nan) if zero_is_missing else df[column]
+    df_plot = df[values.notna()].copy()
     df_plot.index = pd.PeriodIndex(df_plot[MIDDLE_DATE], freq="D")
     return df_plot
 
@@ -308,7 +358,8 @@ def analyse_fit(
 
     samples = get_vector_var("voting_intention", trace) - inputs.centre_offset
     samples.index = pd.period_range(inputs.day_zero, periods=len(samples), freq="D")
-    return _Estimate(samples, _nonzero_polls(df_model, fit.column), fit.column, palette)
+    polls = _polls_with_value(df_model, fit.column, zero_is_missing=fit.measure != "net")
+    return _Estimate(samples, polls, fit.column, palette)
 
 
 def _plot_combined(
@@ -344,54 +395,15 @@ def _plot_combined(
     )
 
 
-def _net_satisfaction(
-    era: LeaderEra, df: pd.DataFrame, est: dict[tuple[str, Measure], _Estimate]
-) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Return net satisfaction samples (satisfied - dissatisfied), its polls, and its poll column."""
-    sat = est[era.leader, "satisfied"].samples
-    dis = est[era.leader, "dissatisfied"].samples
-    common_idx = sat.index.intersection(dis.index)
-    net_samples = sat.loc[common_idx] - dis.loc[common_idx]
-
-    cols = columns_for_era(era)
-    df_era = filter_df_to_era(df, era)
-    df_net = df_era[df_era[cols["satisfied"]].notna() & df_era[cols["dissatisfied"]].notna()].copy()
-    net_col = f"{era.leader} Net Satisfaction"
-    df_net[net_col] = pd.to_numeric(df_net[cols["satisfied"]], errors="coerce") - pd.to_numeric(
-        df_net[cols["dissatisfied"]], errors="coerce"
-    )
-    df_net = df_net[df_net[net_col].notna()].copy()
-    df_net.index = pd.PeriodIndex(df_net[MIDDLE_DATE], freq="D")
-    return net_samples, df_net, net_col
-
-
-NetData = dict[str, tuple[pd.DataFrame, pd.DataFrame, str]]  # leader -> (samples, polls, column)
-
-
-def _net_by_party(net_eras: list[LeaderEra], net: NetData, show: bool) -> None:
-    """Draw net satisfaction for each party, with its polls."""
-    by_party: dict[str, list[LeaderEra]] = defaultdict(list)
-    for era in net_eras:
-        by_party[era.party].append(era)
-    for party, eras in by_party.items():
-        curves = [(e, net[e.leader][0], net[e.leader][1], net[e.leader][2], e.ppm_palette) for e in eras]
-        _plot_combined(
-            curves,
-            title=f"Net Satisfaction: {party}",
-            ylabel="Percentage points",
-            n_polls=sum(len(net[e.leader][1]) for e in eras),
-            show=show,
-            zero_line=True,
-        )
-
-
-def _net_all_parties(net_eras: list[LeaderEra], net: NetData, show: bool) -> None:
+def _net_all_parties(net: list[tuple[LeaderEra, _Estimate]], show: bool) -> None:
     """Draw every party's net satisfaction on one chart, lines only."""
+    if not net:
+        return
     _plot_combined(
-        [(e, net[e.leader][0], None, None, e.ppm_palette) for e in net_eras],
-        title="Net Satisfaction",
+        [(e, x.samples, None, None, x.palette) for e, x in net],
+        title=MEASURE_TITLES["net"],
         ylabel="Percentage points",
-        n_polls=sum(len(net[e.leader][1]) for e in net_eras),
+        n_polls=sum(len(x.polls) for _, x in net),
         show=show,
         zero_line=True,
         ncol=3,
@@ -417,7 +429,7 @@ def _chart_fits(df: pd.DataFrame, source: Callable[[Fit], Fitted | None], show: 
         for party, eras in eras_by_party().items():
             for era in eras:
                 fit = Fit(era, measure)
-                if (fitted := source(fit)) is None:
+                if measure not in era.measures or (fitted := source(fit)) is None:
                     continue
                 inputs, trace, settings = fitted
                 est[era.leader, measure] = analyse_fit(fit, df, inputs, trace, settings=settings, show=show)
@@ -426,20 +438,17 @@ def _chart_fits(df: pd.DataFrame, source: Callable[[Fit], Fitted | None], show: 
                 _plot_combined(
                     [(e, x.samples, x.polls, x.column, x.palette) for e, x in done],
                     title=f"{MEASURE_TITLES[measure]}: {party}",
-                    ylabel="Percent (%)",
+                    ylabel="Percentage points" if measure == "net" else "Percent (%)",
                     n_polls=sum(len(x.polls) for _, x in done),
                     show=show,
+                    zero_line=measure == "net",
                 )
             plt.close("all")
-
-    net_eras = [e for e in LEADER_ERAS if (e.leader, "satisfied") in est and (e.leader, "dissatisfied") in est]
-    net = {era.leader: _net_satisfaction(era, df, est) for era in net_eras}
-    _net_by_party(net_eras, net, show)
 
     # preferred PM, every party on one chart, lines only. The poll count is the
     # era's polls with a preferred PM value, 3-way polls included (as before).
     ppm_eras = [e for e in LEADER_ERAS if (e.leader, "ppm") in est]
-    n_ppm = sum(len(_nonzero_polls(filter_df_to_era(df, e), columns_for_era(e)["ppm"])) for e in ppm_eras)
+    n_ppm = sum(len(_polls_with_value(filter_df_to_era(df, e), columns_for_era(e)["ppm"])) for e in ppm_eras)
     _plot_combined(
         [(e, est[e.leader, "ppm"].samples, None, None, est[e.leader, "ppm"].palette) for e in ppm_eras],
         title="Preferred Prime Minister",
@@ -448,7 +457,7 @@ def _chart_fits(df: pd.DataFrame, source: Callable[[Fit], Fitted | None], show: 
         show=show,
         ncol=3,
     )
-    _net_all_parties(net_eras, net, show)
+    _net_all_parties([(e, est[e.leader, "net"]) for e in LEADER_ERAS if (e.leader, "net") in est], show)
     plt.close("all")
 
 
@@ -459,7 +468,7 @@ def run(sampler: SamplerSettings, show: bool = False) -> None:
 
     def fit_now(fit: Fit) -> Fitted | None:
         result = _fit_and_save(fit, source, sampler, records)
-        return None if result is None else (*result, MODEL)
+        return None if result is None else (*result, model_for(fit.measure))
 
     _chart_fits(load_polls(source), fit_now, show)
 

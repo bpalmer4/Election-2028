@@ -12,7 +12,7 @@ JOBS = {  # job name -> its main(), which returns the exit code
     "winner": sportsbet_winner.main,  # Sportsbet: winner of the next federal election
     "next-pm": sportsbet_next_pm.main,  # Sportsbet: PM after the next federal election
     "polls": wikipedia.main,  # Wikipedia: scrape and save today's polls unconditionally
-    "poll-check": poll_check.main,  # Wikipedia: save and email only if polls were added
+    "poll-check": poll_check.main,  # Wikipedia: save and email only if polls changed
 }
 
 

@@ -35,20 +35,47 @@ TPP_PAIR = 2  # each 2pp matchup has two sides
 ESSENTIAL_REDIST_LOWER = 85
 ESSENTIAL_REDIST_UPPER = 99
 
-# 2025 preference flow file used by the 2025-flow derived 2pp builder.
+# 2025 preference flow file used by the 2025-flow derived 2pp builder. Source:
+# Australian Electoral Commission, 2025 federal election, two-party-preferred
+# flow of preferences by party (national, ALP vs L/NP).
 PREF_FLOWS_2025 = paths.PREFERENCES / "2025-two-party-preferred-flow-by-party.csv"
 
 # ALP share of preferences (0-1) for an ALP-vs-ONP matchup. The AEC didn't
-# run national ALP-vs-ONP 2pp counts in 2025, so we use two reference flow
-# sets. The "Minor & Ind" bucket combines IND with Wikipedia's Others (OTH in
+# run national ALP-vs-ONP 2pp counts in 2025, so we use reference flow
+# sets from elsewhere. The "Minor & Ind" bucket combines IND with Wikipedia's Others (OTH in
 # older captures) because pollsters don't all break IND out: applying
 # separate IND vs Others rates would amplify pollster bucketing noise rather
 # than reduce it.
 #
-# Bonham SA 2026 rates: from the Kevin Bonham aggregation post analysing
-# the 2026 South Australian election. He published L/NP, GRN and IND only;
-# we apply his IND rate to the combined Minor & Ind bucket.
+# Bonham SA 2026 rates: from Kevin Bonham, "The Amazing 2026 South Australian
+# Election: Final Lower House Results And Poll Performance" (Apr 2026).
+# https://kevinbonham.blogspot.com/2026/04/the-amazing-2026-south-australian.html
+# These are his modelled estimates from the published distributions of
+# preferences, not official flows: no ECSA flow data for 2026 could be found as
+# of 1 Jan 2027, so replace these rates if it is published. He gave Liberal, GRN
+# and IND rates only; we apply his Liberal rate to all of L/NP, and his IND rate
+# to the combined Minor & Ind bucket.
 BONHAM_SA26_FLOWS = {"L/NP": 0.339, "GRN": 0.848, "Minor & Ind": 0.559}
+
+# ALP share (0-1) of ONP preferences, ALP vs L/NP, at the 2026 Victorian election.
+# From Kevin Bonham, "Victoria 2026: Final Lower House Results And Poll
+# Performance" (24 Dec 2026).
+# https://kevinbonham.blogspot.com/2026/12/victoria-2026-final-lower-house-results.html
+# He puts the flow at "around 87%" to the Coalition at 3CP exclusions
+# between the Coalition and Labor. He thinks 87% is likely an underestimate for
+# ONP first-preference voters. He published no GRN or minor-party rates, so the
+# "synth-vic26" variant takes those from the 2025 federal election.
+BONHAM_VIC26_ONP_FLOW = 0.13
+
+# Pooled ALP share (0-1) of all other parties' preferences, ALP vs ONP, at the
+# 2026 Victorian election. From Ben Raue, The Tally Room, "Did One Nation really
+# not get any preferences?" (Dec 2026). https://www.tallyroom.com.au/69298
+# ONP averaged 50.4% across 14 ALP-ONP counts. A weak source: a simple average
+# of partial, early counts, in seats where the VEC expected an ALP-ONP finish.
+# No split by party was published, so every bucket gets the same rate and the
+# series does not respond to votes moving between L/NP, GRN and Minor & Ind.
+TALLY_ROOM_VIC26_POOLED_FLOW = 0.496
+TALLY_ROOM_VIC26_ONP_FLOWS = dict.fromkeys(("L/NP", "GRN", "Minor & Ind"), TALLY_ROOM_VIC26_POOLED_FLOW)
 
 # Theoretical clean-round flows. GRN strongly prefers ALP over ONP; L/NP
 # weakly prefers ONP over ALP; Minor & Ind sits roughly mid-range (the bucket
@@ -142,10 +169,23 @@ def alp_flow_rates_2025() -> dict[str, float]:
 
 
 def derived_2pp_variants() -> list[Variant]:
-    """Return the recipe for every derived ALP 2pp series."""
+    """Return the recipe for every derived ALP 2pp series.
+
+    Names must be unique, as they name the derived columns. The order sets the
+    line styles on the combined 2pp chart: this one keeps lines of the same
+    colour (counter party) distinguishable. Labels are kept short, as longer
+    ones overrun the chart footers.
+    """
     return [
         Variant(name="synth-2025", counter="L/NP", flows=alp_flow_rates_2025(), label="2025 election"),
         Variant(name="synth-sa26", counter="ONP", flows=BONHAM_SA26_FLOWS, label="Bonham SA26"),
+        Variant(name="synth-vic26-onp", counter="ONP", flows=TALLY_ROOM_VIC26_ONP_FLOWS, label="Tally Room Vic26"),
+        Variant(
+            name="synth-vic26",
+            counter="L/NP",
+            flows={**alp_flow_rates_2025(), "ONP": BONHAM_VIC26_ONP_FLOW},
+            label="2025/Bonham Vic26",
+        ),
         # synth-th (theoretical clean-round flows) disabled: uncomment to re-enable.
         # Variant(name="synth-th", counter="ONP", flows=THEORETICAL_ONP_FLOWS, label="Theoretical"),  # noqa: ERA001
     ]
