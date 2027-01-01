@@ -25,6 +25,7 @@ LOG_FILE = paths.AUTOMATED / "scraper.log"
 OUTPUT_CSV = paths.BETTING_DATA / "sportsbet-2028-election-winner.csv"
 SCRAPER_NAME = "Election Betting Scraper"
 MIN_CSV_COLUMNS = 3  # Datetime, Party, Odds: fewer means the file lacks the current header
+NO_PRICE = "N/A"  # shown on an outcome that cannot be backed, such as a market note listed as an outcome
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +311,18 @@ class RobustScraper:
         logger.warning("No working selector found for %s", context)
         return None
 
+    def _read_outcome(self, container: Tag) -> tuple[str, str]:
+        """Return the name and price text in one outcome container, both empty if either is not found."""
+        name_element = self.find_element_with_fallbacks(container, self.name_selectors, "name")
+        price_element = self.find_element_with_fallbacks(container, self.price_selectors, "price")
+        if not (name_element and price_element):
+            return "", ""
+
+        # Handle cases where selectors return single elements or lists
+        name_tag = name_element[0] if isinstance(name_element, list) else name_element
+        price_tag = price_element[0] if isinstance(price_element, list) else price_element
+        return name_tag.get_text(strip=True), price_tag.get_text(strip=True)
+
     def extract_odds_data(self, soup: BeautifulSoup) -> dict[str, str] | None:
         """Extract betting odds data from the market page HTML.
 
@@ -351,25 +364,14 @@ class RobustScraper:
             results: dict[str, str] = {}
             for container in outcome_containers:
                 try:
-                    # Find the political party/coalition name within this container
-                    name_element = self.find_element_with_fallbacks(container, self.name_selectors, "name")
+                    name, price = self._read_outcome(container)
 
-                    # Find the betting odds/price within this container
-                    price_element = self.find_element_with_fallbacks(container, self.price_selectors, "price")
-
-                    if name_element and price_element:
-                        # Handle cases where selectors return single elements or lists
-                        name_tag = name_element[0] if isinstance(name_element, list) else name_element
-                        price_tag = price_element[0] if isinstance(price_element, list) else price_element
-
-                        # Extract clean text content (remove whitespace)
-                        name = name_tag.get_text(strip=True)
-                        price = price_tag.get_text(strip=True)
-
-                        # Store the party -> odds mapping
-                        if name and price:
-                            results[name] = price
-                            logger.info("Extracted: %s -> %s", name, price)
+                    # Store the party -> odds mapping, leaving out anything without a price
+                    if price == NO_PRICE:
+                        logger.info("Skipped, no price: %s", name)
+                    elif name and price:
+                        results[name] = price
+                        logger.info("Extracted: %s -> %s", name, price)
 
                 except Exception:
                     logger.warning("Failed to extract from container", exc_info=True)

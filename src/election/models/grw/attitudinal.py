@@ -1,4 +1,8 @@
-"""GRW aggregation of attitudinal polling: preferred PM and leader satisfaction, per leadership era."""
+"""GRW aggregation of attitudinal polling, per leadership era.
+
+Preferred PM (two-way, the PM's lead over each opponent, and three-way shares)
+and leader satisfaction (satisfied, dissatisfied and net).
+"""
 
 import math
 from collections import defaultdict
@@ -48,18 +52,33 @@ MODEL = ModelSettings(
     min_fit_polls=5,
 )
 # Net satisfaction is modelled directly, on each poll's own net, because some
-# polls publish only a net. Net is the difference of two series that each step
-# by MODEL.innovation a day, so its step is sqrt(2) times as large.
-NET_MODEL = replace(MODEL, innovation=MODEL.innovation * math.sqrt(2))
+# polls publish only a net. Net, like a preferred PM lead, is the difference of
+# two series that each step by MODEL.innovation a day, so its step is sqrt(2)
+# times as large.
+DIFFERENCE_MODEL = replace(MODEL, innovation=MODEL.innovation * math.sqrt(2))
 SAMPLER = SamplerSettings(max_tree_depth=12)
 
-Measure = Literal["ppm", "satisfied", "dissatisfied", "net"]
-MEASURES: tuple[Measure, ...] = ("ppm", "satisfied", "dissatisfied", "net")
+PRIME_MINISTER = "Albanese"  # leads are the PM's margin over each opponent
+
+Measure = Literal["ppm", "satisfied", "dissatisfied", "net", "lead", "three_way"]
+MEASURES: tuple[Measure, ...] = ("ppm", "satisfied", "dissatisfied", "net", "lead", "three_way")
+STANDARD_MEASURES: tuple[Measure, ...] = ("ppm", "satisfied", "dissatisfied", "net")
+DIFFERENCES: frozenset[Measure] = frozenset({"net", "lead"})  # can be negative, and zero is a real reading
 MEASURE_TITLES: dict[Measure, str] = {
     "ppm": "Preferred Prime Minister",
     "satisfied": "Satisfaction - Satisfied",
     "dissatisfied": "Satisfaction - Dissatisfied",
     "net": "Net Satisfaction",
+    "lead": f"{PRIME_MINISTER} Lead as Preferred PM",
+    "three_way": "Three-way Preferred PM",
+}
+MEASURE_YLABELS: dict[Measure, str] = {
+    "ppm": "Percent (%)",
+    "satisfied": "Percent (%)",
+    "dissatisfied": "Percent (%)",
+    "net": "Percentage points",
+    "lead": "Percentage points",
+    "three_way": "Percent of those naming one of the three",
 }
 
 
@@ -71,19 +90,27 @@ class LeaderEra:
     party: str  # "Labor", "Coalition" or "One Nation"
     start: str | None  # ISO date, or None (from the beginning of the data)
     end: str | None  # ISO date, or None (to the end of the data)
-    ppm_palette: str  # palette for the preferred PM and net satisfaction charts
+    ppm_palette: str  # palette for every chart but satisfied and dissatisfied
     ppm_color: str  # colour for the preferred PM comparison chart
-    measures: tuple[Measure, ...] = MEASURES  # the measures modelled for this leader
+    measures: tuple[Measure, ...] = STANDARD_MEASURES  # the measures modelled for this leader
 
 
 # Each era defines a leader, their party, date range and plot colours. To add
 # a new leader (e.g. a third Coalition leader or second Labor leader), append
 # an entry: the code handles any number of eras per party.
 LEADER_ERAS = [
-    LeaderEra("Albanese", "Labor", None, None, "Reds", "#dd0000"),
+    LeaderEra(PRIME_MINISTER, "Labor", None, None, "Reds", "#dd0000", measures=(*STANDARD_MEASURES, "three_way")),
     LeaderEra("Ley", "Coalition", None, "2026-02-13", "Blues", "#0000dd"),
-    LeaderEra("Taylor", "Coalition", "2026-02-13", None, "Purples", "#6600cc"),
-    LeaderEra("Hanson", "One Nation", None, None, "Oranges", "#ff8c00", measures=("net",)),
+    LeaderEra("Taylor", "Coalition", "2026-02-13", None, "Purples", "#6600cc", measures=MEASURES),
+    LeaderEra(
+        "Hanson",
+        "One Nation",
+        None,
+        None,
+        "Oranges",
+        "#ff8c00",
+        measures=("satisfied", "dissatisfied", "net", "lead", "three_way"),
+    ),
 ]
 
 # Satisfaction palette sequences, cycled per era within a party: each entry is
@@ -115,31 +142,44 @@ def columns_for_era(era: LeaderEra) -> dict[Measure, str]:
         "ppm": f"Preferred prime minister {era.leader}",
         "satisfied": f"{era.leader} Satisfied",
         "dissatisfied": f"{era.leader} Dissatisfied",
-        "net": f"{era.leader} Net Satisfaction",  # calculated in load_polls
+        # the rest are calculated in load_polls
+        "net": f"{era.leader} Net Satisfaction",
+        "lead": f"{PRIME_MINISTER} lead over {era.leader}",
+        "three_way": f"Three-way share {era.leader}",
     }
 
 
 def model_for(measure: Measure) -> ModelSettings:
     """Return the model settings for a measure."""
-    return NET_MODEL if measure == "net" else MODEL
+    return DIFFERENCE_MODEL if measure in DIFFERENCES else MODEL
 
 
 def palette_for(era: LeaderEra, measure: Measure) -> str:
     """Return the palette for an era and measure."""
-    if measure in {"ppm", "net"}:
-        return era.ppm_palette
     sat_pal, dis_pal = SAT_PALETTE_MAP[era.leader]
-    return sat_pal if measure == "satisfied" else dis_pal
+    if measure == "satisfied":
+        return sat_pal
+    return dis_pal if measure == "dissatisfied" else era.ppm_palette
 
 
-def filter_df_to_era(df: pd.DataFrame, era: LeaderEra) -> pd.DataFrame:
-    """Return the polls within a leader's era."""
+def legend_for(era: LeaderEra, measure: Measure) -> str:
+    """Return the legend stem for an era and measure: the leader, or for a lead, the opponent."""
+    return f"v {era.leader}" if measure == "lead" else era.leader
+
+
+def in_era(df: pd.DataFrame, era: LeaderEra) -> pd.Series:
+    """Return whether each poll is within a leader's era."""
     mask = pd.Series(data=True, index=df.index)
     if era.start is not None:
         mask &= df[MIDDLE_DATE] >= pd.Timestamp(era.start)
     if era.end is not None:
         mask &= df[MIDDLE_DATE] < pd.Timestamp(era.end)
-    return df[mask].copy()
+    return mask
+
+
+def filter_df_to_era(df: pd.DataFrame, era: LeaderEra) -> pd.DataFrame:
+    """Return the polls within a leader's era."""
+    return df[in_era(df, era)].copy()
 
 
 def _add_transition_lines(ax: Axes) -> None:
@@ -228,6 +268,37 @@ def _net_satisfaction(df: pd.DataFrame, leader: str) -> pd.Series:
     return (satisfied - dissatisfied).fillna(published)
 
 
+def _add_contests(df: pd.DataFrame) -> None:
+    """Add the PM's lead over each opponent, and each candidate's three-way share, to df in place.
+
+    A lead comes only from two-way questions. A three-way question names the PM,
+    the Coalition leader of the day and Hanson; its shares are of those naming
+    one of the three, because pollsters differ widely in how many they leave
+    undecided (about 30% for RedBridge, none for Newspoll).
+    """
+    missing = pd.Series(np.nan, index=df.index)
+    named = {
+        era.leader: df[col] if (col := columns_for_era(era)["ppm"]) in df.columns else missing
+        for era in LEADER_ERAS
+    }
+    n_named = pd.DataFrame({leader: values.notna() for leader, values in named.items()}).sum(axis=1)
+    for era in LEADER_ERAS:
+        if "lead" in era.measures:
+            lead = named[PRIME_MINISTER] - named[era.leader]
+            df[columns_for_era(era)["lead"]] = lead.where(n_named == 2)  # noqa: PLR2004 - two-way
+
+    contenders = [era for era in LEADER_ERAS if "three_way" in era.measures]
+    for era in contenders:
+        df[columns_for_era(era)["three_way"]] = np.nan
+    for coalition in (era for era in contenders if era.party == "Coalition"):
+        trio = [era for era in contenders if era.party != "Coalition"] + [coalition]
+        # a missing candidate makes the total, and so every share, missing
+        total = sum((named[era.leader] for era in trio), start=pd.Series(0.0, index=df.index))
+        for era in trio:
+            col = columns_for_era(era)["three_way"]
+            df[col] = df[col].where(~in_era(df, coalition), named[era.leader] / total * 100)
+
+
 @cache
 def load_polls(source: Path) -> pd.DataFrame:
     """Load and prepare one attitudinal capture for modelling (cached per file)."""
@@ -266,6 +337,7 @@ def load_polls(source: Path) -> pd.DataFrame:
             df[col] = _to_number(df[col])
     for era in LEADER_ERAS:
         df[columns_for_era(era)["net"]] = _net_satisfaction(df, era.leader)
+    _add_contests(df)
     print(f"{source.name}: {len(df)} polls, {df[MIDDLE_DATE].min():%Y-%m-%d} to {df[MIDDLE_DATE].max():%Y-%m-%d}")
     return df
 
@@ -323,7 +395,7 @@ class _Estimate:
 def _polls_with_value(df: pd.DataFrame, column: str, *, zero_is_missing: bool = True) -> pd.DataFrame:
     """Return the polls with a value in column, on a daily PeriodIndex.
 
-    A zero percentage means missing; a net of zero is a real reading.
+    A zero percentage means missing; a net or lead of zero is a real reading.
     """
     values = df[column].replace(0, np.nan) if zero_is_missing else df[column]
     df_plot = df[values.notna()].copy()
@@ -358,12 +430,12 @@ def analyse_fit(
 
     samples = get_vector_var("voting_intention", trace) - inputs.centre_offset
     samples.index = pd.period_range(inputs.day_zero, periods=len(samples), freq="D")
-    polls = _polls_with_value(df_model, fit.column, zero_is_missing=fit.measure != "net")
+    polls = _polls_with_value(df_model, fit.column, zero_is_missing=fit.measure not in DIFFERENCES)
     return _Estimate(samples, polls, fit.column, palette)
 
 
 def _plot_combined(
-    curves: Sequence[tuple[LeaderEra, pd.DataFrame, pd.DataFrame | None, str | None, str]],
+    curves: Sequence[tuple[str, pd.DataFrame, pd.DataFrame | None, str | None, str]],
     *,
     title: str,
     ylabel: str,
@@ -374,12 +446,12 @@ def _plot_combined(
 ) -> None:
     """Draw several eras' posterior time series on one 12x6 chart, with leader-change lines.
 
-    Each curve is (era, samples, polls or None, poll column or None, palette).
+    Each curve is (legend stem, samples, polls or None, poll column or None, palette).
     """
     _, ax = plt.subplots(figsize=(12, 6))
-    for era, samples, polls, column, palette in curves:
+    for legend_stem, samples, polls, column, palette in curves:
         ax, _ = plot_posterior_timeseries(
-            samples, poll_data=polls, poll_column=column, legend_stem=era.leader, palette=palette, ax=ax
+            samples, poll_data=polls, poll_column=column, legend_stem=legend_stem, palette=palette, ax=ax
         )
     if zero_line:
         ax.axhline(0, color="black", linestyle="-", linewidth=0.5, zorder=2)
@@ -395,17 +467,20 @@ def _plot_combined(
     )
 
 
-def _net_all_parties(net: list[tuple[LeaderEra, _Estimate]], show: bool) -> None:
-    """Draw every party's net satisfaction on one chart, lines only."""
-    if not net:
+def _all_parties(est: dict[tuple[str, Measure], _Estimate], measure: Measure, show: bool) -> None:
+    """Draw every party's estimates of one measure on one chart, lines only."""
+    done = [(e, est[e.leader, measure]) for e in LEADER_ERAS if (e.leader, measure) in est]
+    if not done:
         return
+    counts = [len(x.polls) for _, x in done]
     _plot_combined(
-        [(e, x.samples, None, None, x.palette) for e, x in net],
-        title=MEASURE_TITLES["net"],
-        ylabel="Percentage points",
-        n_polls=sum(len(x.polls) for _, x in net),
+        [(legend_for(e, measure), x.samples, None, None, x.palette) for e, x in done],
+        title=MEASURE_TITLES[measure],
+        ylabel=MEASURE_YLABELS[measure],
+        # the three-way shares all come from the same polls
+        n_polls=max(counts) if measure == "three_way" else sum(counts),
         show=show,
-        zero_line=True,
+        zero_line=measure in DIFFERENCES,
         ncol=3,
     )
 
@@ -436,12 +511,12 @@ def _chart_fits(df: pd.DataFrame, source: Callable[[Fit], Fitted | None], show: 
             done = [(e, est[e.leader, measure]) for e in eras if (e.leader, measure) in est]
             if done:
                 _plot_combined(
-                    [(e, x.samples, x.polls, x.column, x.palette) for e, x in done],
+                    [(legend_for(e, measure), x.samples, x.polls, x.column, x.palette) for e, x in done],
                     title=f"{MEASURE_TITLES[measure]}: {party}",
-                    ylabel="Percentage points" if measure == "net" else "Percent (%)",
+                    ylabel=MEASURE_YLABELS[measure],
                     n_polls=sum(len(x.polls) for _, x in done),
                     show=show,
-                    zero_line=measure == "net",
+                    zero_line=measure in DIFFERENCES,
                 )
             plt.close("all")
 
@@ -450,14 +525,15 @@ def _chart_fits(df: pd.DataFrame, source: Callable[[Fit], Fitted | None], show: 
     ppm_eras = [e for e in LEADER_ERAS if (e.leader, "ppm") in est]
     n_ppm = sum(len(_polls_with_value(filter_df_to_era(df, e), columns_for_era(e)["ppm"])) for e in ppm_eras)
     _plot_combined(
-        [(e, est[e.leader, "ppm"].samples, None, None, est[e.leader, "ppm"].palette) for e in ppm_eras],
+        [(e.leader, est[e.leader, "ppm"].samples, None, None, est[e.leader, "ppm"].palette) for e in ppm_eras],
         title="Preferred Prime Minister",
         ylabel="Percent (%)",
         n_polls=n_ppm,
         show=show,
         ncol=3,
     )
-    _net_all_parties([(e, est[e.leader, "net"]) for e in LEADER_ERAS if (e.leader, "net") in est], show)
+    for measure in ("net", "lead", "three_way"):
+        _all_parties(est, measure, show)
     plt.close("all")
 
 

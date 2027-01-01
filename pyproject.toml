@@ -6,6 +6,10 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = "election"
 
+# numba caps numpy; without a floor, uv pairs a too-new numpy with an old, uncapped numba beta
+[tool.uv]
+constraint-dependencies = ["numba>=0.68"]
+
 [project]
 name = "Election-2028"
 version = "0.0.0"

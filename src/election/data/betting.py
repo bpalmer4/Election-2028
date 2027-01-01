@@ -73,8 +73,9 @@ def _read_long(csv: Path) -> pd.DataFrame:
         raise ValueError(f"No data found in {csv}")
 
     # Sportsbet sometimes shows a market note in an outcome row, with no price
-    # (e.g. "Coalition = Liberal & Nationals ONLY..." from 25 Jun 2026). The
-    # scraper records it with Odds N/A; it is not an outcome, so drop it.
+    # (e.g. "Coalition = Liberal & Nationals ONLY..." from 25 Jun 2026). Until
+    # January 2027 the winner scraper recorded it with Odds N/A; it is not an
+    # outcome, so drop it.
     odds = pd.to_numeric(df["Odds"], errors="coerce")
     unpriced = odds.isna()
     if unpriced.any():
